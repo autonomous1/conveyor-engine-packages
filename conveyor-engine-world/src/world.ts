@@ -4,6 +4,7 @@ import { UniformGrid } from "./spatial.js";
 import {
   DEFAULT_MOVEMENT,
   type CanonicalWorldState,
+  type CollisionBlocker,
   type MovementConfig,
   type QueryFilter,
   type StaticObstacle,
@@ -60,6 +61,7 @@ export class AuthoritativeWorld {
   private spawnCursor = 0;
   private readonly actionEpoch = new Map<EntityId, number>();
   private readonly actionName = new Map<EntityId, string>();
+  private readonly lastBlockers = new Map<EntityId, CollisionBlocker>();
 
   constructor(opts: { worldVersion?: string; cellSize?: number; movement?: Partial<MovementConfig> } = {}) {
     this.worldVersion = opts.worldVersion ?? "world-v1";
@@ -90,6 +92,7 @@ export class AuthoritativeWorld {
       maxX: Math.max(obstacle.minX, obstacle.maxX),
       minZ: Math.min(obstacle.minZ, obstacle.maxZ),
       maxZ: Math.max(obstacle.minZ, obstacle.maxZ),
+      ...(obstacle.source !== undefined ? { source: obstacle.source } : {}),
     };
     if (Number.isFinite(obstacle.minY) && Number.isFinite(obstacle.maxY)) {
       next.minY = Math.min(obstacle.minY!, obstacle.maxY!);
@@ -101,6 +104,14 @@ export class AuthoritativeWorld {
 
   listObstacles(): readonly StaticObstacle[] {
     return this.obstacles;
+  }
+
+  /**
+   * The collision blocker for an entity in the latest commit, or undefined
+   * when the entity was not pushed. The collision resolution is unchanged.
+   */
+  lastBlocker(id: EntityId): CollisionBlocker | undefined {
+    return this.lastBlockers.get(id);
   }
 
   setWorldBounds(bounds: WorldBounds): void {
@@ -199,6 +210,7 @@ export class AuthoritativeWorld {
     });
     this.store.beginCommit();
     try {
+      this.lastBlockers.clear();
       for (const { c } of cmds) this.apply(c);
       this.resolveObstacles();
       if (this.actorSeparation) this.resolveActors();
@@ -227,12 +239,16 @@ export class AuthoritativeWorld {
       if (!view) return;
       let x = view.position.x;
       let z = view.position.z;
+      const x0 = x;
+      const z0 = z;
       let vx = view.velocity.x;
       let vz = view.velocity.z;
       const r = view.radius;
       const feet = view.position.y;
       const head = feet + this.pawnHeight;
       let moved = false;
+      let blocker: { component: "aabb" | "bounds"; id?: number; source?: string; axis: "x" | "z" } | undefined;
+      let blockerAxis: "x" | "z" = "x";
       for (const obs of this.obstacles) {
         if (obs.minY !== undefined && obs.maxY !== undefined && (feet >= obs.maxY || head <= obs.minY)) continue;
         const minX = obs.minX - r;
@@ -248,33 +264,54 @@ export class AuthoritativeWorld {
         if (smallest === pushLeft) {
           x = minX;
           vx = Math.min(0, vx);
+          blockerAxis = "x";
         } else if (smallest === pushRight) {
           x = maxX;
           vx = Math.max(0, vx);
+          blockerAxis = "x";
         } else if (smallest === pushDown) {
           z = minZ;
           vz = Math.min(0, vz);
+          blockerAxis = "z";
         } else {
           z = maxZ;
           vz = Math.max(0, vz);
+          blockerAxis = "z";
         }
         moved = true;
+        blocker = {
+          component: "aabb",
+          id: obs.id,
+          ...(obs.source !== undefined ? { source: obs.source } : {}),
+          axis: blockerAxis,
+        };
       }
       if (this.bounds) {
         const b = this.bounds;
         const clampedX = Math.min(b.maxX - r, Math.max(b.minX + r, x));
         const clampedZ = Math.min(b.maxZ - r, Math.max(b.minZ + r, z));
-        if (clampedX !== x) vx = 0;
-        if (clampedZ !== z) vz = 0;
+        if (clampedX !== x) { vx = 0; blockerAxis = "x"; }
+        if (clampedZ !== z) { vz = 0; blockerAxis = "z"; }
         if (clampedX !== x || clampedZ !== z) {
           x = clampedX;
           z = clampedZ;
           moved = true;
+          blocker = { component: "bounds", axis: blockerAxis };
         }
       }
       if (moved) {
         this.store.setTransform(id, { x, y: view.position.y, z }, view.rotation, view.scale);
         this.store.setVelocity(id, { x: vx, y: view.velocity.y, z: vz });
+        if (blocker) {
+          this.lastBlockers.set(id, {
+            ...blocker,
+            push: blocker.axis === "x" ? x - x0 : z - z0,
+            moved: true,
+            x,
+            y: view.position.y,
+            z,
+          });
+        }
       }
     });
   }
@@ -321,6 +358,27 @@ export class AuthoritativeWorld {
           b.rotation,
           b.scale,
         );
+        const axis: "x" | "z" = Math.abs(nx) >= Math.abs(nz) ? "x" : "z";
+        this.lastBlockers.set(aId, {
+          component: "pawn",
+          id: bId,
+          axis,
+          push: axis === "x" ? -nx * push : -nz * push,
+          moved: true,
+          x: aNow.position.x - nx * push,
+          y: aNow.position.y,
+          z: aNow.position.z - nz * push,
+        });
+        this.lastBlockers.set(bId, {
+          component: "pawn",
+          id: aId,
+          axis,
+          push: axis === "x" ? nx * push : nz * push,
+          moved: true,
+          x: b.position.x + nx * push,
+          y: b.position.y,
+          z: b.position.z + nz * push,
+        });
       }
     }
   }

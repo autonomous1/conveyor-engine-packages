@@ -42,6 +42,25 @@ export type StaticObstacle = {
   /** Set together. Absent means the box blocks at every height. */
   minY?: number;
   maxY?: number;
+  /** The host's placement/source label, e.g. a pickup box or `lift:<id>`. */
+  source?: string;
+};
+
+/**
+ * The last collision blocker recorded for an entity in the latest commit.
+ * `component` is the world component that pushed: AABB, pawn, or bounds.
+ * `push` is the signed displacement along `axis` (negative = -x/-z).
+ */
+export type CollisionBlocker = {
+  component: "aabb" | "pawn" | "bounds";
+  id?: number;
+  source?: string;
+  axis: "x" | "z";
+  push: number;
+  moved: boolean;
+  x: number;
+  y: number;
+  z: number;
 };
 
 export type WorldBounds = {
